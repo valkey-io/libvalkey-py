@@ -115,7 +115,10 @@ static PyObject *createDecodedString(libvalkey_ReaderObject *self, const char *s
     if (self->encoding == NULL || !self->shouldDecode) {
         obj = PyBytes_FromStringAndSize(str, len);
     } else {
+        /* Decoding may run Python code, which must not free these strings. */
+        self->decoding++;
         obj = PyUnicode_Decode(str, len, self->encoding, self->errors);
+        self->decoding--;
         if (obj == NULL) {
             /* Store error when this is the first. */
             if (self->error.ptype == NULL)
@@ -298,6 +301,13 @@ static int _Reader_set_encoding(libvalkey_ReaderObject *self, char *encoding, ch
         Py_DECREF(result);
     }
 
+    /* Check this after the lookups above, as they may run Python code too. */
+    if (self->decoding) {
+        PyErr_SetString(PyExc_RuntimeError,
+                        "cannot change the encoding while a reply is being decoded");
+        return -1;
+    }
+
     if (encoding) {
         encoding_copy = sdsnew(encoding);
         if (encoding_copy == NULL) {
@@ -374,6 +384,7 @@ static PyObject *Reader_new(PyTypeObject *type, PyObject *args, PyObject *kwds) 
         self->errors = NULL;
         self->notEnoughDataObject = Py_False;
         self->shouldDecode = 1;
+        self->decoding = 0;
         self->protocolErrorClass = LIBVALKEY_STATE->VkErr_ProtocolError;
         self->replyErrorClass = LIBVALKEY_STATE->VkErr_ReplyError;
         self->pendingObject = NULL;

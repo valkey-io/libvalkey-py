@@ -12,6 +12,9 @@ typedef struct {
     char *encoding;
     char *errors;
     int shouldDecode;
+    /* Number of decodes in progress; encoding and errors must not be freed
+     * while it is non-zero. */
+    int decoding;
     PyObject *protocolErrorClass;
     PyObject *replyErrorClass;
     PyObject *notEnoughDataObject;
