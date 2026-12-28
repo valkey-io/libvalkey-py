@@ -32,9 +32,12 @@ def test_reader_releases_type_reference():
     # Bind the type to a local name: repeatedly loading libvalkey.Reader lets
     # CPython's LOAD_ATTR cache hold a reference, which skews the count.
     Reader = libvalkey.Reader
+    # Free-threaded builds only settle a type's reference count during a GC.
+    gc.collect()
     before = sys.getrefcount(Reader)
     for _ in range(1000):
         Reader()
+    gc.collect()
     assert sys.getrefcount(Reader) == before
 
 

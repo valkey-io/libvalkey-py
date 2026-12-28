@@ -64,6 +64,32 @@ PyType_Spec libvalkey_ReaderSpec = {
     libvalkey_ReaderSlots,
 };
 
+/* Every method accesses the Reader inside a critical section, which serializes
+ * threads. That is not enough for gets() and __init__(), which can run Python
+ * code (callbacks, codecs, finalizers): the critical section may be suspended
+ * meanwhile, and the code may call the Reader itself. So they mark the Reader
+ * busy, and raise RuntimeError if it already is. A lock held throughout would
+ * deadlock when a callback uses its own Reader.
+ *
+ * feed() and set_encoding() are fine at such a point, except while a string is
+ * being decoded, see createDecodedString(). Otherwise the parser uses no pointer
+ * into its buffer after a callback, and only moves its position relatively.
+ *
+ * Call with the critical section held. */
+static int Reader_enter(libvalkey_ReaderObject *self) {
+    if (self->busy) {
+        PyErr_SetString(PyExc_RuntimeError,
+                        "Reader is already in use by a callback or another thread");
+        return -1;
+    }
+    self->busy = 1;
+    return 0;
+}
+
+static void Reader_leave(libvalkey_ReaderObject *self) {
+    self->busy = 0;
+}
+
 static void *tryParentize(const valkeyReadTask *task, PyObject *obj) {
     libvalkey_ReaderObject *self = (libvalkey_ReaderObject*)task->privdata;
     if (task && task->parent) {
@@ -115,7 +141,8 @@ static PyObject *createDecodedString(libvalkey_ReaderObject *self, const char *s
     if (self->encoding == NULL || !self->shouldDecode) {
         obj = PyBytes_FromStringAndSize(str, len);
     } else {
-        /* Decoding may run Python code, which must not free these strings. */
+        /* Decoding may run Python code, which must not free these strings, nor
+         * the reader's buffer that str points into. */
         self->decoding++;
         obj = PyUnicode_Decode(str, len, self->encoding, self->errors);
         self->decoding--;
@@ -257,6 +284,14 @@ static int Reader_traverse(libvalkey_ReaderObject *self, visitproc visit, void *
     return 0;
 }
 
+/* Releasing the old object can run Python code, so do it last. */
+static void replaceObject(PyObject **target, PyObject *value) {
+    PyObject *old = *target;
+    Py_INCREF(value);
+    *target = value;
+    Py_DECREF(old);
+}
+
 static int _Reader_set_exception(PyObject **target, PyObject *value) {
     int callable;
     callable = PyCallable_Check(value);
@@ -266,18 +301,13 @@ static int _Reader_set_exception(PyObject **target, PyObject *value) {
         return 0;
     }
 
-    Py_DECREF(*target);
-    *target = value;
-    Py_INCREF(*target);
+    replaceObject(target, value);
     return 1;
 }
 
-static int _Reader_set_encoding(libvalkey_ReaderObject *self, char *encoding, char *errors) {
+/* Looking up a codec can run Python code, so do it before locking the Reader. */
+static int checkEncoding(char *encoding, char *errors) {
     PyObject *codecs, *result;
-    /* The strings from PyArg_ParseTuple's "z" format only live for the duration
-     * of the call, so the reader keeps its own copies. */
-    sds encoding_copy = NULL;
-    sds errors_copy;
 
     if (encoding) {  // validate that the encoding exists, raises LookupError if not
         codecs = PyImport_ImportModule("codecs");
@@ -301,7 +331,15 @@ static int _Reader_set_encoding(libvalkey_ReaderObject *self, char *encoding, ch
         Py_DECREF(result);
     }
 
-    /* Check this after the lookups above, as they may run Python code too. */
+    return 0;
+}
+
+static int _Reader_set_encoding(libvalkey_ReaderObject *self, char *encoding, char *errors) {
+    /* The strings from PyArg_ParseTuple's "z" format only live for the duration
+     * of the call, so the reader keeps its own copies. */
+    sds encoding_copy = NULL;
+    sds errors_copy;
+
     if (self->decoding) {
         PyErr_SetString(PyExc_RuntimeError,
                         "cannot change the encoding while a reply is being decoded");
@@ -331,6 +369,25 @@ static int _Reader_set_encoding(libvalkey_ReaderObject *self, char *encoding, ch
     return 0;
 }
 
+static int _Reader_configure(libvalkey_ReaderObject *self, PyObject *protocolErrorClass,
+                             PyObject *replyErrorClass, PyObject *notEnoughData,
+                             int convertSetsToLists, char *encoding, char *errors) {
+    if (protocolErrorClass)
+        if (!_Reader_set_exception(&self->protocolErrorClass, protocolErrorClass))
+            return -1;
+
+    if (replyErrorClass)
+        if (!_Reader_set_exception(&self->replyErrorClass, replyErrorClass))
+            return -1;
+
+    if (notEnoughData)
+        replaceObject(&self->notEnoughDataObject, notEnoughData);
+
+    self->convertSetsToLists = convertSetsToLists;
+
+    return _Reader_set_encoding(self, encoding, errors);
+}
+
 static int Reader_init(libvalkey_ReaderObject *self, PyObject *args, PyObject *kwds) {
     static char *kwlist[] = {
         "protocolError",
@@ -347,29 +404,23 @@ static int Reader_init(libvalkey_ReaderObject *self, PyObject *args, PyObject *k
     char *encoding = NULL;
     char *errors = NULL;
     int convertSetsToLists = 0;
+    int res = -1;
 
     if (!PyArg_ParseTupleAndKeywords(args, kwds, "|OOzzOp", kwlist,
         &protocolErrorClass, &replyErrorClass, &encoding, &errors, &notEnoughData, &convertSetsToLists))
             return -1;
 
-    if (protocolErrorClass)
-        if (!_Reader_set_exception(&self->protocolErrorClass, protocolErrorClass))
-            return -1;
+    if (checkEncoding(encoding, errors) == -1)
+        return -1;
 
-    if (replyErrorClass)
-        if (!_Reader_set_exception(&self->replyErrorClass, replyErrorClass))
-            return -1;
-
-    if (notEnoughData) {
-        Py_DECREF(self->notEnoughDataObject);
-        self->notEnoughDataObject = notEnoughData;
-
-        Py_INCREF(self->notEnoughDataObject);
+    BEGIN_CRITICAL_SECTION(self);
+    if (Reader_enter(self) == 0) {
+        res = _Reader_configure(self, protocolErrorClass, replyErrorClass,
+                                notEnoughData, convertSetsToLists, encoding, errors);
+        Reader_leave(self);
     }
-
-    self->convertSetsToLists = convertSetsToLists;
-
-    return _Reader_set_encoding(self, encoding, errors);
+    END_CRITICAL_SECTION();
+    return res;
 }
 
 static PyObject *Reader_new(PyTypeObject *type, PyObject *args, PyObject *kwds) {
@@ -385,12 +436,15 @@ static PyObject *Reader_new(PyTypeObject *type, PyObject *args, PyObject *kwds) 
         self->notEnoughDataObject = Py_False;
         self->shouldDecode = 1;
         self->decoding = 0;
-        self->protocolErrorClass = LIBVALKEY_STATE->VkErr_ProtocolError;
-        self->replyErrorClass = LIBVALKEY_STATE->VkErr_ReplyError;
+        self->busy = 0;
         self->pendingObject = NULL;
         self->convertSetsToLists = 0;
+        LOCK_MODULE();
+        self->protocolErrorClass = LIBVALKEY_STATE->VkErr_ProtocolError;
+        self->replyErrorClass = LIBVALKEY_STATE->VkErr_ReplyError;
         Py_INCREF(self->protocolErrorClass);
         Py_INCREF(self->replyErrorClass);
+        UNLOCK_MODULE();
         Py_INCREF(self->notEnoughDataObject);
 
         self->error.ptype = NULL;
@@ -404,6 +458,7 @@ static PyObject *Reader_feed(libvalkey_ReaderObject *self, PyObject *args) {
     Py_buffer buf;
     Py_ssize_t off = 0;
     Py_ssize_t len = -1;
+    int res = -1;
 
     if (!PyArg_ParseTuple(args, "s*|nn", &buf, &off, &len)) {
         return NULL;
@@ -423,7 +478,18 @@ static PyObject *Reader_feed(libvalkey_ReaderObject *self, PyObject *args) {
       goto error;
     }
 
-    valkeyReaderFeed(self->reader, (char *)buf.buf + off, len);
+    BEGIN_CRITICAL_SECTION(self);
+    if (self->decoding) {
+        PyErr_SetString(PyExc_RuntimeError,
+                        "cannot feed the Reader while a reply is being decoded");
+    } else {
+        valkeyReaderFeed(self->reader, (char *)buf.buf + off, len);
+        res = 0;
+    }
+    END_CRITICAL_SECTION();
+    if (res == -1)
+        goto error;
+
     PyBuffer_Release(&buf);
     Py_RETURN_NONE;
 
@@ -432,13 +498,8 @@ error:
     return NULL;
 }
 
-static PyObject *Reader_gets(libvalkey_ReaderObject *self, PyObject *args) {
+static PyObject *_Reader_get_reply(libvalkey_ReaderObject *self) {
     PyObject *obj;
-
-    self->shouldDecode = 1;
-    if (!PyArg_ParseTuple(args, "|i", &self->shouldDecode)) {
-        return NULL;
-    }
 
     if (valkeyReaderGetReply(self->reader, (void**)&obj) == VALKEY_ERR) {
         PyObject *err = NULL;
@@ -482,6 +543,24 @@ static PyObject *Reader_gets(libvalkey_ReaderObject *self, PyObject *args) {
     }
 }
 
+static PyObject *Reader_gets(libvalkey_ReaderObject *self, PyObject *args) {
+    int shouldDecode = 1;
+    PyObject *res = NULL;
+
+    if (!PyArg_ParseTuple(args, "|i", &shouldDecode)) {
+        return NULL;
+    }
+
+    BEGIN_CRITICAL_SECTION(self);
+    if (Reader_enter(self) == 0) {
+        self->shouldDecode = shouldDecode;
+        res = _Reader_get_reply(self);
+        Reader_leave(self);
+    }
+    END_CRITICAL_SECTION();
+    return res;
+}
+
 static PyObject *Reader_setmaxbuf(libvalkey_ReaderObject *self, PyObject *arg) {
     long maxbuf;
 
@@ -496,22 +575,36 @@ static PyObject *Reader_setmaxbuf(libvalkey_ReaderObject *self, PyObject *arg) {
             return NULL;
         }
     }
+    BEGIN_CRITICAL_SECTION(self);
     self->reader->maxbuf = maxbuf;
+    END_CRITICAL_SECTION();
 
     Py_INCREF(Py_None);
     return Py_None;
 }
 
 static PyObject *Reader_getmaxbuf(libvalkey_ReaderObject *self) {
-    return PyLong_FromSize_t(self->reader->maxbuf);
+    size_t maxbuf;
+    BEGIN_CRITICAL_SECTION(self);
+    maxbuf = self->reader->maxbuf;
+    END_CRITICAL_SECTION();
+    return PyLong_FromSize_t(maxbuf);
 }
 
 static PyObject *Reader_len(libvalkey_ReaderObject *self) {
-    return PyLong_FromSize_t(self->reader->len);
+    size_t len;
+    BEGIN_CRITICAL_SECTION(self);
+    len = self->reader->len;
+    END_CRITICAL_SECTION();
+    return PyLong_FromSize_t(len);
 }
 
 static PyObject *Reader_has_data(libvalkey_ReaderObject *self) {
-    if(self->reader->pos < self->reader->len)
+    int hasData;
+    BEGIN_CRITICAL_SECTION(self);
+    hasData = self->reader->pos < self->reader->len;
+    END_CRITICAL_SECTION();
+    if (hasData)
         Py_RETURN_TRUE;
     Py_RETURN_FALSE;
 }
@@ -520,11 +613,18 @@ static PyObject *Reader_set_encoding(libvalkey_ReaderObject *self, PyObject *arg
     static char *kwlist[] = { "encoding", "errors", NULL };
     char *encoding = NULL;
     char *errors = NULL;
+    int res = -1;
 
     if (!PyArg_ParseTupleAndKeywords(args, kwds, "|zz", kwlist, &encoding, &errors))
         return NULL;
 
-    if(_Reader_set_encoding(self, encoding, errors) == -1)
+    if (checkEncoding(encoding, errors) == -1)
+        return NULL;
+
+    BEGIN_CRITICAL_SECTION(self);
+    res = _Reader_set_encoding(self, encoding, errors);
+    END_CRITICAL_SECTION();
+    if (res == -1)
         return NULL;
 
     Py_RETURN_NONE;
@@ -533,7 +633,12 @@ static PyObject *Reader_set_encoding(libvalkey_ReaderObject *self, PyObject *arg
 
 static PyObject *Reader_convertSetsToLists(PyObject *obj, void *closure) {
     libvalkey_ReaderObject *self = (libvalkey_ReaderObject*)obj;
-    PyObject *result = PyBool_FromLong(self->convertSetsToLists);
+    PyObject *result;
+    int convertSetsToLists;
+    BEGIN_CRITICAL_SECTION(self);
+    convertSetsToLists = self->convertSetsToLists;
+    END_CRITICAL_SECTION();
+    result = PyBool_FromLong(convertSetsToLists);
     Py_INCREF(result);
     return result;
 }
