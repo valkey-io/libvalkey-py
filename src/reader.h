@@ -12,9 +12,10 @@ typedef struct {
     char *encoding;
     char *errors;
     int shouldDecode;
-    /* Number of decodes in progress; encoding and errors must not be freed
-     * while it is non-zero. */
+    /* Nonzero while a decode is using the strings above and reader->buf. */
     int decoding;
+    /* Set while gets() or __init__() runs, see Reader_enter(). */
+    int busy;
     PyObject *protocolErrorClass;
     PyObject *replyErrorClass;
     PyObject *notEnoughDataObject;

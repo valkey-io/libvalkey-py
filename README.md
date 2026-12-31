@@ -117,6 +117,18 @@ its `except` clauses), `Reader` can be initialized with the `protocolError` and
 subclass of `Exception`. When not provided, `Reader` will use the default
 error types.
 
+#### Threads
+
+`Reader` can be shared between threads, including on free-threaded builds of
+Python. A reader is a single stream of replies, so most applications want one
+per connection.
+
+While `gets` or `__init__` runs Python code, such as a `replyError` function,
+calling either of them on the same reader raises a `RuntimeError`. So does
+calling `feed` or `set_encoding` while Python code decodes a string, for example
+in a decoding error handler. The refused call changes nothing and can be
+repeated later. This applies to calls from that code and from other threads.
+
 ## Benchmarks
 
 The repository contains a benchmarking script in the `benchmark` directory,

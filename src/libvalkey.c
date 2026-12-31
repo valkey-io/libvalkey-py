@@ -51,42 +51,55 @@ static struct PyModuleDef libvalkey_ModuleDef = {
 
 /* Keep pointer around for other classes to access the module state. */
 PyObject *mod_libvalkey;
+#ifdef Py_GIL_DISABLED
+PyMutex mod_libvalkey_mutex;
+#endif
 
 PyMODINIT_FUNC PyInit_libvalkey(void)
 
 {
-    mod_libvalkey = PyModule_Create(&libvalkey_ModuleDef);
-    if (mod_libvalkey == NULL) {
+    PyObject *module = PyModule_Create(&libvalkey_ModuleDef);
+    if (module == NULL) {
         return NULL;
     }
 
-    /* Setup custom exceptions */
-    LIBVALKEY_STATE->VkErr_Base =
-        PyErr_NewException(MOD_LIBVALKEY ".LibvalkeyError", PyExc_Exception, NULL);
-    LIBVALKEY_STATE->VkErr_ProtocolError =
-        PyErr_NewException(MOD_LIBVALKEY ".ProtocolError", LIBVALKEY_STATE->VkErr_Base, NULL);
-    LIBVALKEY_STATE->VkErr_ReplyError =
-        PyErr_NewException(MOD_LIBVALKEY ".ReplyError", LIBVALKEY_STATE->VkErr_Base, NULL);
+#ifdef Py_GIL_DISABLED
+    if (PyUnstable_Module_SetGIL(module, Py_MOD_GIL_NOT_USED) < 0) {
+        Py_DECREF(module);
+        return NULL;
+    }
+#endif
 
-    Py_INCREF(LIBVALKEY_STATE->VkErr_Base);
-    PyModule_AddObject(mod_libvalkey, "LibvalkeyError", LIBVALKEY_STATE->VkErr_Base);
-    Py_INCREF(LIBVALKEY_STATE->VkErr_ProtocolError);
-    PyModule_AddObject(mod_libvalkey, "ProtocolError", LIBVALKEY_STATE->VkErr_ProtocolError);
-    Py_INCREF(LIBVALKEY_STATE->VkErr_ReplyError);
-    PyModule_AddObject(mod_libvalkey, "ReplyError", LIBVALKEY_STATE->VkErr_ReplyError);
+    /* Setup custom exceptions */
+    GET_STATE(module)->VkErr_Base =
+        PyErr_NewException(MOD_LIBVALKEY ".LibvalkeyError", PyExc_Exception, NULL);
+    GET_STATE(module)->VkErr_ProtocolError =
+        PyErr_NewException(MOD_LIBVALKEY ".ProtocolError", GET_STATE(module)->VkErr_Base, NULL);
+    GET_STATE(module)->VkErr_ReplyError =
+        PyErr_NewException(MOD_LIBVALKEY ".ReplyError", GET_STATE(module)->VkErr_Base, NULL);
+
+    Py_INCREF(GET_STATE(module)->VkErr_Base);
+    PyModule_AddObject(module, "LibvalkeyError", GET_STATE(module)->VkErr_Base);
+    Py_INCREF(GET_STATE(module)->VkErr_ProtocolError);
+    PyModule_AddObject(module, "ProtocolError", GET_STATE(module)->VkErr_ProtocolError);
+    Py_INCREF(GET_STATE(module)->VkErr_ReplyError);
+    PyModule_AddObject(module, "ReplyError", GET_STATE(module)->VkErr_ReplyError);
 
     PyObject *reader_type = PyType_FromSpec(&libvalkey_ReaderSpec);
     if (reader_type == NULL) {
-        Py_DECREF(mod_libvalkey);
-        mod_libvalkey = NULL;
+        Py_DECREF(module);
         return NULL;
     }
-    if (PyModule_AddObject(mod_libvalkey, "Reader", reader_type) < 0) {
+    if (PyModule_AddObject(module, "Reader", reader_type) < 0) {
         Py_DECREF(reader_type);
-        Py_DECREF(mod_libvalkey);
-        mod_libvalkey = NULL;
+        Py_DECREF(module);
         return NULL;
     }
 
-    return mod_libvalkey;
+    /* Other threads may be creating Readers if this is not the first import. */
+    LOCK_MODULE();
+    mod_libvalkey = module;
+    UNLOCK_MODULE();
+
+    return module;
 }
